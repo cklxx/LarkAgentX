@@ -152,13 +152,31 @@ def _interactive_login():
 
 
 def cmd_send(args):
+    from .config import record_sent_id
     client = LarkClient(LarkAuth())
     text = ' '.join(args.text)
-    msg_id = client.send_msg(text, args.chat_id, root_id=args.root)
+    if getattr(args, 'md', False):
+        if args.root or args.quote:
+            print('注意: --md 卡片走主会话流,不支持 --root/--quote 线程定位,定位参数已忽略', file=sys.stderr)
+        ok, msg_id = client.send_markdown_card(text, args.chat_id)
+        if not ok:
+            print('卡片发送失败', file=sys.stderr)
+            return 1
+        if msg_id:
+            record_sent_id(str(msg_id))
+            st = Storage()
+            st.save_message({'msg_id': msg_id, 'chat_id': args.chat_id, 'chat_type': 0, 'scope': 'chat', 'anchor': '', 'root_id': '', 'parent_id': '', 'from_id': client.auth.user_id, 'msg_type': 14, 'msg_type_name': 'CARD', 'content': text, 'create_time': int(datetime.now().timestamp())}, sender_name='我', direction='out')
+            print(f'已发送卡片 msg_id={msg_id}')
+        else:
+            print('卡片已发送(未回查到 msg_id)')
+        return 0
+    msg_id = client.send_msg(text, args.chat_id, root_id=args.root, quote_to=args.quote)
     if msg_id:
+        record_sent_id(str(msg_id))
         st = Storage()
         # 用服务端 id 落库,监听收到回显时会补全这条而不是再插一条
-        st.save_message({'msg_id': msg_id, 'chat_id': args.chat_id, 'chat_type': 0, 'scope': 'topic' if args.root else 'chat', 'anchor': args.root or '', 'from_id': client.auth.user_id, 'msg_type': 4, 'msg_type_name': 'TEXT', 'content': text, 'create_time': int(datetime.now().timestamp())}, sender_name='我', direction='out')
+        is_topic = bool(args.root)
+        st.save_message({'msg_id': msg_id, 'chat_id': args.chat_id, 'chat_type': 0, 'scope': 'topic' if is_topic else 'chat', 'anchor': args.root or '', 'root_id': args.root or args.quote or '', 'parent_id': args.quote or args.root or '', 'from_id': client.auth.user_id, 'msg_type': 4, 'msg_type_name': 'TEXT', 'content': text, 'create_time': int(datetime.now().timestamp())}, sender_name='我', direction='out')
         print(f'已发送 msg_id={msg_id}')
         return 0
     print('发送失败', file=sys.stderr)
@@ -317,7 +335,7 @@ async def _listen(args, auth):
     if cfg_agent and (not auth.user_id):
         print('无法确定当前账号 user_id,--agent 存在自回环风险,已拒绝启动。请先 lark auth check 确认凭证有效。', file=sys.stderr)
         raise SystemExit(1)
-    from .config import load_config
+    from .config import load_config, record_sent_id
     cfg = load_config()
     t = cfg.get('triggers') or {}
     print('─' * 56, flush=True)
@@ -325,13 +343,22 @@ async def _listen(args, auth):
     print(f"  存储: {cfg['storage_url']}", flush=True)
     print(f"  上下文边界: {cfg['context_scope']}  agent后端: {cfg['agent_backend']}{'  (已启用)' if cfg_agent else '  (未启用,仅入库)'}", flush=True)
     print(f"  触发前缀: {t.get('prefix') or '(全部消息)'}  自定义提示词: {'有' if cfg.get('system_prompt') else '无'}", flush=True)
+    print(f"  回复模式: {cfg.get('reply_mode', 'auto')} (auto=模型按内容选 --quote/--md卡片/--root; 话题内强制 root 纯文本)  触发表情: {cfg.get('ack_emoji') or '关'}", flush=True)
+    print(f"  无前缀续聊: {'开' if cfg.get('followup_prefixless', True) else '关'} (仅话题/线程内 anchor 消息; 窗口 {cfg.get('followup_window', 1800)}s; 发送台账过滤 bot 回声; 主会话流仍需 ！)", flush=True)
     print('─' * 56, flush=True)
     dispatcher = None
     if cfg_agent:
         backend = get_backend()
-        async def reply_fn(chat_id, text, root_id=None):
-            return await asyncio.to_thread(client.send_msg, text, chat_id, root_id)
-        dispatcher = AgentDispatcher(backend, reply_fn)
+        async def reply_fn(chat_id, text, root_id=None, quote_id=None):
+            mid = await asyncio.to_thread(
+                client.send_msg, text, chat_id, root_id=root_id, quote_to=quote_id)
+            if mid:
+                record_sent_id(str(mid))
+            return mid
+        async def react_fn(msg, emoji_key):
+            return await asyncio.to_thread(
+                client.add_reaction, msg.get('chat_id'), msg.get('msg_id'), emoji_key)
+        dispatcher = AgentDispatcher(backend, reply_fn, react_fn=react_fn)
     name_cache = {}
     async def on_message(msg):
         chat_id = msg['chat_id']
@@ -409,7 +436,9 @@ def main():
     p = sub.add_parser('send', help='发送文本消息')
     p.add_argument('chat_id')
     p.add_argument('text', nargs='+')
-    p.add_argument('--root', help='话题/线程根消息 id,回复进话题')
+    p.add_argument('--root', help='话题/线程根消息 id,回复进话题/线程')
+    p.add_argument('--quote', help='引用回复指定消息 id(留在主会话的内联引用,非话题线程)')
+    p.add_argument('--md', action='store_true', help='以飞书卡片发送并渲染 Markdown(主会话流,不支持线程定位)')
     p.set_defaults(fn=cmd_send)
     p = sub.add_parser('config', help='查看生效中的配置(配置项写在 .env 里)')
     p.set_defaults(fn=cmd_config)

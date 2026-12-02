@@ -1,4 +1,6 @@
 import asyncio
+import os
+import sqlite3
 import threading
 import time
 from urllib.parse import urlencode
@@ -145,10 +147,15 @@ class LarkClient:
         resp.raise_for_status()
         return resp.content
 
-    def send_msg(self, text: str, chat_id: str, root_id: str=None):
-        """返回服务端分配的消息 id;未能确认发送成功(请求失败,或响应里拿不到 id)时返回 None。"""
-        thread_chat = bool(root_id) and self.is_thread_chat(chat_id)
-        pkt = builders.build_send_message_packet(text, str(chat_id), generate_long_request_id(), root_id=root_id, thread_chat=thread_chat)
+    def send_msg(self, text: str, chat_id: str, root_id: str=None, quote_to: str=None):
+        """返回服务端分配的消息 id;未能确认发送成功(请求失败,或响应里拿不到 id)时返回 None。
+        root_id: 话题/线程根(话题群或显式线程回复);quote_to: 主会话内联引用的目标消息 id。"""
+        if quote_to:
+            pkt = builders.build_send_message_packet(
+                text, str(chat_id), generate_long_request_id(), root_id=str(quote_to), quote=True)
+        else:
+            thread_chat = bool(root_id) and self.is_thread_chat(chat_id)
+            pkt = builders.build_send_message_packet(text, str(chat_id), generate_long_request_id(), root_id=root_id, thread_chat=thread_chat)
         try:
             content = self._gateway_post(pkt)
         except Exception as e:
@@ -163,6 +170,78 @@ class LarkClient:
             logger.error('服务端已接受发送请求,但响应里没有消息 id,无法确认是否发出')
             return None
         return msg_id
+
+    # 卡片链路复用本机 lark-cli 的飞书 app(cli_a9f074df7179dbd2, 卡片页脚显示
+    # 其应用名); clientId 必须是真实 appId, 乱填返回 1001。可用环境变量覆盖。
+    CARD_APP_ID = os.environ.get('LARKX_CARD_APP_ID', 'cli_a9f074df7179dbd2')
+
+    def send_markdown_card(self, markdown: str, chat_id: str) -> tuple:
+        """以 owner 身份发飞书卡片渲染 Markdown。
+
+        实测链路(2026-12-02): cmd=2070 card_utils.CardJsonToPB 把
+        {"card": <卡片JSON>} 转成 CardContent 并返回 cardKey;
+        cmd=2071 card_utils.SendPreviewCard 按 cardKey 发到 chatId,
+        落库消息 type=14、sender=owner(消息 id 7714650598494309561 验证)。
+        2071 响应不回消息 id, 用只读库等 WSS 回显回查。
+        返回 (ok, msg_id): ok=False 表示链路失败; ok=True 时 msg_id 可能为 None。
+        已知天花板: 2071 请求无 root/quote 字段, 卡片只进主会话流, 不能进话题线程。
+        """
+        envelope = builders.build_markdown_card_envelope(markdown)
+        try:
+            conv = self.api('card_utils.CardJsonToPBRequest',
+                            {'jsonStr': envelope, 'clientId': self.CARD_APP_ID})
+        except Exception as e:
+            logger.error(f'卡片 JSON 转换失败: {e}')
+            return (False, None)
+        card_key = ((conv or {}).get('i18nCard') or {}).get('cardKey')
+        if not card_key:
+            logger.error(f'卡片转换未返回 cardKey: {conv}')
+            return (False, None)
+        try:
+            sent = self.api('card_utils.SendPreviewCardRequest',
+                            {'cardKey': card_key, 'chatId': int(chat_id),
+                             'appId': self.CARD_APP_ID})
+        except Exception as e:
+            logger.error(f'卡片发送失败: {e}')
+            return (False, None)
+        if sent and sent.get('status') not in (0, None):
+            logger.error(f'卡片发送业务错误: {sent}')
+            return (False, None)
+        return (True, self._latest_out_card_id(chat_id))
+
+    def _latest_out_card_id(self, chat_id: str, wait: float = 6.0):
+        """等 WSS 回显落库后, 从只读消息库取本会话最新 outgoing 卡片 id。"""
+        from .config import DB_DEFAULT_PATH
+        deadline = time.time() + wait
+        since = int(time.time()) - 60
+        while time.time() < deadline:
+            try:
+                con = sqlite3.connect(f'file:{DB_DEFAULT_PATH}?mode=ro', uri=True)
+                row = con.execute(
+                    "SELECT msg_id FROM messages WHERE chat_id=? AND msg_type=14 "
+                    "AND direction='out' AND create_time>=? ORDER BY create_time DESC LIMIT 1",
+                    (str(chat_id), since)).fetchone()
+                con.close()
+                if row:
+                    return str(row[0])
+            except Exception as e:
+                logger.debug(f'回查卡片 msg_id 失败: {e}')
+            time.sleep(1)
+        return None
+
+    def add_reaction(self, chat_id: str, message_id: str, emoji_key: str = 'OK') -> bool:
+        """在指定消息上添加表情回应(reaction)。emoji_key 为飞书 reactionKey,
+        如 OK(👌)、THUMBSUP(👍)、LOVE(❤️);可用 reactions.PullUsedReactionsRequest 查键表。"""
+        try:
+            resp = self.api('reactions.PutReactionRequest', {
+                'messageId': str(message_id),
+                'reactionType': str(emoji_key),
+            })
+            logger.info(f'表情回应已添加 key={emoji_key} msg={message_id} resp={resp}')
+            return True
+        except Exception as e:
+            logger.error(f'添加表情回应失败 msg={message_id} key={emoji_key}: {e}')
+            return False
 
     def search(self, query: str):
         pkt = builders.build_search_packet(query, generate_long_request_id(), self.auth.region.locale)
@@ -243,7 +322,9 @@ class LarkClient:
             summary, data = decoders.decode_message_content(message_type, v.get('content', b''))
             root_id = v.get('rootId') or ''
             scope, anchor = decoders.resolve_scope(v.get('id'), message_type, chat_type, root_id, v.get('threadId') or '', thread_chat)
-            msg = {'msg_id': v.get('id'), 'msg_type': message_type, 'msg_type_name': decoders.MSG_TYPE_NAMES.get(message_type, str(message_type)), 'from_id': v.get('fromId'), 'chat_id': v.get('chatId') or v.get('channelId') or str(chat_id), 'chat_type': chat_type, 'chat_type_name': decoders.CHAT_TYPE_NAMES.get(chat_type, str(chat_type)), 'scope': scope, 'anchor': anchor, 'at_me': False, 'root_id': root_id, 'parent_id': v.get('parentId') or '', 'cid': v.get('cid') or '', 'position': v.get('position') or int(pos_key), 'create_time': v.get('createTime'), 'content': summary, 'content_data': data}
+            _tid = str(v.get('threadId') or '')
+            _mid = str(v.get('id') or '')
+            msg = {'msg_id': v.get('id'), 'msg_type': message_type, 'msg_type_name': decoders.MSG_TYPE_NAMES.get(message_type, str(message_type)), 'from_id': v.get('fromId'), 'chat_id': v.get('chatId') or v.get('channelId') or str(chat_id), 'chat_type': chat_type, 'chat_type_name': decoders.CHAT_TYPE_NAMES.get(chat_type, str(chat_type)), 'scope': scope, 'anchor': anchor, 'in_thread': bool(_tid) and _tid != _mid, 'at_me': False, 'root_id': root_id, 'parent_id': v.get('parentId') or '', 'cid': v.get('cid') or '', 'position': v.get('position') or int(pos_key), 'create_time': v.get('createTime'), 'content': summary, 'content_data': data}
             out.append(msg)
             if save_storage is not None:
                 try:

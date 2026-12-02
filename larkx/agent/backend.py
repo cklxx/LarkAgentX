@@ -20,7 +20,8 @@ class AgentBackend:
         pass
 
 
-CMD_TEMPLATE = 'claude -p --dangerously-skip-permissions'
+# 主 v41 / 兜底 claude-db821 的模型切换在 wrapper 里，见 ~/.local/bin/larkx-agent
+CMD_TEMPLATE = '/Users/bytedance/.local/bin/larkx-agent'
 
 
 class ClaudeCodeBackend(AgentBackend):
